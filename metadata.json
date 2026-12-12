@@ -1,0 +1,6 @@
+{
+  "name": "10-Slot MIDI Merger",
+  "description": "Combine up to 10 Standard MIDI files into a single multi-track or single-track MIDI file with per-slot channel mapping, transposition, timing offsets, and live audio preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
