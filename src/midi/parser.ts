@@ -11,6 +11,7 @@ import {
 } from './types';
 
 const DEFAULT_MPQN = 500_000; // 120 BPM
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: false });
 
 class ByteReader {
   private offset = 0;
@@ -47,41 +48,63 @@ class ByteReader {
   }
 
   readUint16(): number {
-    const b1 = this.readUint8();
-    const b2 = this.readUint8();
-    return (b1 << 8) | b2;
+    if (this.offset + 2 > this.data.length) {
+      throw new Error('Unexpected end of MIDI data while reading uint16.');
+    }
+    const d = this.data;
+    const o = this.offset;
+    this.offset = o + 2;
+    return (d[o] << 8) | d[o + 1];
   }
 
   readUint32(): number {
-    const b1 = this.readUint8();
-    const b2 = this.readUint8();
-    const b3 = this.readUint8();
-    const b4 = this.readUint8();
-    return ((b1 << 24) | (b2 << 16) | (b3 << 8) | b4) >>> 0;
+    if (this.offset + 4 > this.data.length) {
+      throw new Error('Unexpected end of MIDI data while reading uint32.');
+    }
+    const d = this.data;
+    const o = this.offset;
+    this.offset = o + 4;
+    return ((d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3]) >>> 0;
   }
 
   readBytes(length: number): Uint8Array {
     if (length < 0 || this.offset + length > this.data.length) {
       throw new Error('Unexpected end of MIDI data while reading chunk bytes.');
     }
-    const slice = this.data.subarray(this.offset, this.offset + length);
+    const slice = this.data.slice(this.offset, this.offset + length);
     this.offset += length;
-    return new Uint8Array(slice);
+    return slice;
   }
 
   readAscii(length: number): string {
-    const bytes = this.readBytes(length);
+    if (length < 0 || this.offset + length > this.data.length) {
+      throw new Error('Unexpected end of MIDI data while reading ASCII.');
+    }
+    const d = this.data;
+    const start = this.offset;
+    this.offset = start + length;
     let out = '';
-    for (let i = 0; i < bytes.length; i++) {
-      out += String.fromCharCode(bytes[i]);
+    for (let i = 0; i < length; i++) {
+      out += String.fromCharCode(d[start + i]);
     }
     return out;
   }
 
   readVarInt(): number {
-    let value = 0;
-    for (let i = 0; i < 4; i++) {
-      const byte = this.readUint8();
+    const d = this.data;
+    if (this.offset >= d.length) {
+      throw new Error('Unexpected end of MIDI data while reading byte.');
+    }
+    let byte = d[this.offset++];
+    if ((byte & 0x80) === 0) {
+      return byte;
+    }
+    let value = byte & 0x7f;
+    for (let i = 1; i < 4; i++) {
+      if (this.offset >= d.length) {
+        throw new Error('Unexpected end of MIDI data while reading byte.');
+      }
+      byte = d[this.offset++];
       value = (value << 7) | (byte & 0x7f);
       if ((byte & 0x80) === 0) {
         return value;
@@ -93,7 +116,7 @@ class ByteReader {
 
 function decodeText(bytes: Uint8Array): string {
   try {
-    return new TextDecoder('utf-8', { fatal: false }).decode(bytes).replace(/\0/g, '').trim();
+    return UTF8_DECODER.decode(bytes).replace(/\0/g, '').trim();
   } catch {
     let out = '';
     for (let i = 0; i < bytes.length; i++) {
@@ -211,33 +234,107 @@ export function tickToSeconds(absTick: number, ppq: number, tempoMap: TempoPoint
   return seconds;
 }
 
+export function isResetSysexEvent(statusByte: number, data: Uint8Array): boolean {
+  if (statusByte !== 0xf0 || data.length < 5) return false;
+  // Universal Non-Realtime GM System On / Off / GM2 System On: F0 7E <id> 09 01|02|03 F7
+  if (data[0] === 0x7e && data[2] === 0x09 && (data[3] === 0x01 || data[3] === 0x02 || data[3] === 0x03)) {
+    return true;
+  }
+  // Roland GS Reset: F0 41 <id> 42 12 40 00 7F 00 <chk> F7
+  if (
+    data.length >= 9 &&
+    data[0] === 0x41 &&
+    data[2] === 0x42 &&
+    data[3] === 0x12 &&
+    data[4] === 0x40 &&
+    data[5] === 0x00 &&
+    data[6] === 0x7f &&
+    data[7] === 0x00
+  ) {
+    return true;
+  }
+  // Yamaha XG System On: F0 43 <id> 4C 00 00 7E 00 F7
+  if (
+    data.length >= 7 &&
+    data[0] === 0x43 &&
+    data[2] === 0x4c &&
+    data[3] === 0x00 &&
+    data[4] === 0x00 &&
+    data[5] === 0x7e &&
+    data[6] === 0x00
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function extractNotes(tracks: MidiTrack[], ppq: number, tempoMap: TempoPoint[], maxTick: number): MidiNote[] {
   const notes: MidiNote[] = [];
+  const singleTempo = tempoMap.length === 1;
+  const singleSecPerTick = singleTempo && ppq > 0 ? tempoMap[0].mpqn / 1_000_000 / ppq : 0;
+  const cumSec = singleTempo ? null : buildCumTempoSeconds(ppq, tempoMap);
 
-  tracks.forEach((track, trackIndex) => {
-    // key: `${channel}:${pitch}` -> FIFO queue of open note-ons
-    const openNotes = new Map<string, Array<{ startTick: number; velocity: number }>>();
+  const toSec = (tick: number): number => {
+    if (tick <= 0 || ppq <= 0) return 0;
+    if (singleTempo) return tick * singleSecPerTick;
+    return tickToSecondsFast(tick, ppq, tempoMap, cumSec!);
+  };
 
-    for (const ev of track.events) {
+  // Key: (channel << 7) | pitch (0..2047) -> FIFO queue of open note-ons (reused across tracks)
+  const openNotes = new Map<number, Array<{ startTick: number; velocity: number; muted: boolean }>>();
+  const chVolume = new Uint8Array(16);
+  const chExpression = new Uint8Array(16);
+
+  for (let trackIndex = 0; trackIndex < tracks.length; trackIndex++) {
+    const track = tracks[trackIndex];
+    const events = track.events;
+    const isTrackMuted = /\[MUTED\]/i.test(track.name ?? '');
+    openNotes.clear();
+    chVolume.fill(127);
+    chExpression.fill(127);
+
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (ev.kind === 'sysex') {
+        if (isResetSysexEvent(ev.statusByte, ev.data)) {
+          chVolume.fill(127);
+          chExpression.fill(127);
+        }
+        continue;
+      }
       if (ev.kind !== 'channel') continue;
 
+      const ch = ev.channel & 0x0f;
+      if (ev.statusType === 0xb0) {
+        if (ev.data1 === 7) {
+          chVolume[ch] = ev.data2 ?? 0;
+        } else if (ev.data1 === 11) {
+          chExpression[ch] = ev.data2 ?? 0;
+        } else if (ev.data1 === 121) {
+          chVolume[ch] = 127;
+          chExpression[ch] = 127;
+        }
+        continue;
+      }
+
       if (ev.statusType === 0x90 && (ev.data2 ?? 0) > 0) {
-        const key = `${ev.channel}:${ev.data1}`;
+        const key = (ch << 7) | (ev.data1 & 0x7f);
         let stack = openNotes.get(key);
         if (!stack) {
           stack = [];
           openNotes.set(key, stack);
         }
-        stack.push({ startTick: ev.absTick, velocity: ev.data2 ?? 64 });
+        const isMutedByState = isTrackMuted || chVolume[ch] === 0 || chExpression[ch] === 0;
+        stack.push({ startTick: ev.absTick, velocity: ev.data2 ?? 64, muted: isMutedByState });
       } else if (ev.statusType === 0x80 || (ev.statusType === 0x90 && (ev.data2 ?? 0) === 0)) {
-        const key = `${ev.channel}:${ev.data1}`;
+        const key = (ch << 7) | (ev.data1 & 0x7f);
         const stack = openNotes.get(key);
         if (stack && stack.length > 0) {
-          const started = stack.shift()!;
-          const endTick = Math.max(started.startTick, ev.absTick);
-          const startSec = tickToSeconds(started.startTick, ppq, tempoMap);
-          const endSec = tickToSeconds(endTick, ppq, tempoMap);
-          notes.push({
+          const started = stack.length === 1 ? stack.pop()! : stack.shift()!;
+          const endTick = ev.absTick > started.startTick ? ev.absTick : started.startTick;
+          const startSec = toSec(started.startTick);
+          const endSec = toSec(endTick);
+          const note: MidiNote = {
             pitch: ev.data1,
             velocity: started.velocity,
             channel: ev.channel,
@@ -246,36 +343,109 @@ export function extractNotes(tracks: MidiTrack[], ppq: number, tempoMap: TempoPo
             startSec,
             durationSec: Math.max(0.02, endSec - startSec),
             trackIndex,
-          });
+          };
+          if (started.muted) {
+            note.muted = true;
+          }
+          notes.push(note);
         }
       }
     }
 
     // Close any unclosed notes cleanly at track/file end
-    for (const [key, stack] of openNotes.entries()) {
-      const [chStr, pitchStr] = key.split(':');
-      const channel = Number(chStr);
-      const pitch = Number(pitchStr);
-      for (const started of stack) {
-        const endTick = Math.max(started.startTick + Math.round(ppq / 4), maxTick);
-        const startSec = tickToSeconds(started.startTick, ppq, tempoMap);
-        const endSec = tickToSeconds(endTick, ppq, tempoMap);
-        notes.push({
-          pitch,
-          velocity: started.velocity,
-          channel,
-          startTick: started.startTick,
-          durationTick: Math.max(1, endTick - started.startTick),
-          startSec,
-          durationSec: Math.max(0.02, endSec - startSec),
-          trackIndex,
+    if (openNotes.size > 0) {
+      for (const [key, stack] of openNotes.entries()) {
+        if (stack.length === 0) continue;
+        const channel = (key >>> 7) & 0x0f;
+        const pitch = key & 0x7f;
+        for (let j = 0; j < stack.length; j++) {
+          const started = stack[j];
+          const endTick = Math.max(started.startTick + Math.round(ppq / 4), maxTick);
+          const startSec = toSec(started.startTick);
+          const endSec = toSec(endTick);
+          const note: MidiNote = {
+            pitch,
+            velocity: started.velocity,
+            channel,
+            startTick: started.startTick,
+            durationTick: Math.max(1, endTick - started.startTick),
+            startSec,
+            durationSec: Math.max(0.02, endSec - startSec),
+            trackIndex,
+          };
+          if (started.muted) {
+            note.muted = true;
+          }
+          notes.push(note);
+        }
+      }
+    }
+  }
+
+  let isSorted = true;
+  for (let i = 1; i < notes.length; i++) {
+    const a = notes[i - 1];
+    const b = notes[i];
+    if (a.startTick > b.startTick || (a.startTick === b.startTick && a.pitch > b.pitch)) {
+      isSorted = false;
+      break;
+    }
+  }
+  if (!isSorted) {
+    notes.sort((a, b) => a.startTick - b.startTick || a.pitch - b.pitch);
+  }
+  return notes;
+}
+
+export function buildParsedMidiFromTracks(
+  format: 0 | 1 | 2,
+  ppq: number,
+  tracks: MidiTrack[]
+): ParsedMidi {
+  const channelsSet = new Set<number>();
+  const timeSignatures: TimeSignaturePoint[] = [];
+  let maxTick = 0;
+
+  for (let t = 0; t < tracks.length; t++) {
+    const events = tracks[t].events;
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (ev.absTick > maxTick) maxTick = ev.absTick;
+      if (ev.kind === 'channel') {
+        channelsSet.add(ev.channel);
+      } else if (ev.kind === 'meta' && ev.metaType === 0x58 && ev.data.length >= 2) {
+        timeSignatures.push({
+          absTick: ev.absTick,
+          numerator: ev.data[0],
+          denominator: Math.pow(2, ev.data[1]),
         });
       }
     }
-  });
+  }
 
-  notes.sort((a, b) => a.startTick - b.startTick || a.pitch - b.pitch);
-  return notes;
+  const tempoMap = buildTempoMap(tracks);
+  const notes = extractNotes(tracks, ppq, tempoMap, maxTick);
+  const durationSeconds = tickToSeconds(maxTick, ppq, tempoMap);
+
+  timeSignatures.sort((a, b) => a.absTick - b.absTick);
+  if (timeSignatures.length === 0) {
+    timeSignatures.push({ absTick: 0, numerator: 4, denominator: 4 });
+  }
+
+  return {
+    format,
+    ppq,
+    tracks,
+    notes,
+    tempoMap,
+    timeSignatures,
+    initialBpm: Math.round(tempoMap[0].bpm * 10) / 10,
+    durationTicks: maxTick,
+    durationSeconds,
+    channelsUsed: Array.from(channelsSet).sort((a, b) => a - b),
+    trackCount: tracks.length,
+    noteCount: notes.length,
+  };
 }
 
 export function parseMidiFile(bytes: Uint8Array): ParsedMidi {

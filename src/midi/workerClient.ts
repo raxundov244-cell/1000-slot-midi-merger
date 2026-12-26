@@ -1,4 +1,4 @@
-import { resolveActiveSlots } from './merger';
+import { resolveIncludedSlots } from './merger';
 import {
   StreamMergeOutput,
   StreamMergeProgress,
@@ -112,16 +112,16 @@ export async function fastMergeMidiSlots(
     signal?: AbortSignal;
   }
 ): Promise<StreamMergeOutput | null> {
-  const active = resolveActiveSlots(slots);
-  if (active.length === 0) return null;
+  const included = resolveIncludedSlots(slots);
+  if (included.length === 0) return null;
 
   const chosen = getWorker();
   if (!chosen) {
-    return streamMergeMidiSlots(active, options, hooks);
+    return streamMergeMidiSlots(included, options, hooks);
   }
 
   // Strip heavy preview arrays before sending slot configs across worker boundary
-  const lightweightSlots: MidiSlotConfig[] = active.map((s) => ({
+  const lightweightSlots: MidiSlotConfig[] = included.map((s) => ({
     ...s,
     parsed: s.parsed
       ? {
@@ -164,7 +164,7 @@ export async function fastMergeMidiSlots(
     } catch {
       hooks?.signal?.removeEventListener('abort', abortHandler);
       pendingTasks.delete(id);
-      streamMergeMidiSlots(active, options, hooks).then(resolve, reject);
+      streamMergeMidiSlots(included, options, hooks).then(resolve, reject);
     }
   });
 }

@@ -1,7 +1,10 @@
-import { memo, useEffect, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, FileAudio, Upload, X } from 'lucide-react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, FileAudio, Repeat, Scissors, Upload, Volume2, VolumeX, X } from 'lucide-react';
 import { DEMO_PRESETS } from '../midi/demoTracks';
+import { buildCumTempoSeconds, tickToSecondsFast } from '../midi/parser';
+import { formatClockTime, parseClockTime } from '../midi/timecode';
 import { MergeMode, MidiSlotConfig, SlotChannelOverride } from '../midi/types';
+import { TimecodeInput } from './TimecodeInput';
 
 export const SLOT_ACCENT_HEX = [
   '#2563EB', // 01 Cobalt
@@ -22,11 +25,15 @@ interface SlotCardProps {
   totalSlots: number;
   mergeMode: MergeMode;
   anySoloActive: boolean;
+  activeTrackNumber?: number | null;
+  isIncludedInMasterLoop?: boolean;
+  isExcludedFromMasterLoop?: boolean;
   onLoadFiles: (slotIndex: number, files: FileList | File[]) => void;
   onLoadPreset: (slotIndex: number, presetId: string) => void;
   onUpdate: (slotIndex: number, patch: Partial<MidiSlotConfig>) => void;
   onClear: (slotIndex: number) => void;
   onMove: (slotIndex: number, direction: -1 | 1) => void;
+  onSplit: (slotIndex: number, splitBeat: number) => void;
 }
 
 function formatDuration(sec: number): string {
@@ -41,21 +48,96 @@ export const SlotCard = memo(function SlotCard({
   totalSlots,
   mergeMode,
   anySoloActive,
+  activeTrackNumber = null,
+  isIncludedInMasterLoop = false,
+  isExcludedFromMasterLoop = false,
   onLoadFiles,
   onLoadPreset,
   onUpdate,
   onClear,
   onMove,
+  onSplit,
 }: SlotCardProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [cutOpen, setCutOpen] = useState(false);
+  const [loopOpen, setLoopOpen] = useState(false);
+  const [splitTimeDraft, setSplitTimeDraft] = useState<string>('');
+
+  const needsBeatTempoMap =
+    slot.parsed !== null &&
+    ((slot.cutStartSec === undefined && slot.cutStartBeats > 0) ||
+      (slot.cutEndSec === undefined && slot.cutEndBeats !== null));
+
+  const slotTempoCumSec = useMemo(
+    () => (needsBeatTempoMap && slot.parsed ? buildCumTempoSeconds(slot.parsed.ppq, slot.parsed.tempoMap) : null),
+    [needsBeatTempoMap, slot.parsed]
+  );
+
+  const totalSlotSec = slot.parsed ? Math.max(0.05, slot.parsed.durationSeconds) : 0;
+
+  const effectiveCutStartSec = useMemo(() => {
+    if (!slot.parsed) return 0;
+    if (slot.cutStartSec !== undefined) {
+      return Math.max(0, Math.min(totalSlotSec, slot.cutStartSec));
+    }
+    if (slot.cutStartBeats > 0 && slotTempoCumSec) {
+      const tick = Math.round(slot.cutStartBeats * slot.parsed.ppq);
+      return Math.max(0, Math.min(totalSlotSec, tickToSecondsFast(tick, slot.parsed.ppq, slot.parsed.tempoMap, slotTempoCumSec)));
+    }
+    return 0;
+  }, [slot.parsed, slot.cutStartSec, slot.cutStartBeats, slotTempoCumSec, totalSlotSec]);
+
+  const effectiveCutEndSec = useMemo(() => {
+    if (!slot.parsed) return 0;
+    if (slot.cutEndSec !== undefined) {
+      return slot.cutEndSec === null
+        ? totalSlotSec
+        : Math.max(effectiveCutStartSec, Math.min(totalSlotSec, slot.cutEndSec));
+    }
+    if (slot.cutEndBeats !== null && slotTempoCumSec) {
+      const tick = Math.round(slot.cutEndBeats * slot.parsed.ppq);
+      return Math.max(
+        effectiveCutStartSec,
+        Math.min(totalSlotSec, tickToSecondsFast(tick, slot.parsed.ppq, slot.parsed.tempoMap, slotTempoCumSec))
+      );
+    }
+    return totalSlotSec;
+  }, [slot.parsed, slot.cutEndSec, slot.cutEndBeats, slotTempoCumSec, totalSlotSec, effectiveCutStartSec]);
+
+  const effectiveOffsetSec = useMemo(() => {
+    if (slot.offsetSec !== undefined) return Math.max(0, slot.offsetSec);
+    if (slot.offsetBeats > 0) {
+      const bpm = slot.parsed?.initialBpm ?? 120;
+      return Math.round(((slot.offsetBeats * 60) / Math.max(20, bpm)) * 100) / 100;
+    }
+    return 0;
+  }, [slot.offsetSec, slot.offsetBeats, slot.parsed]);
+
+  const isSlotTrimmed =
+    slot.parsed !== null &&
+    (effectiveCutStartSec > 0.005 || effectiveCutEndSec < totalSlotSec - 0.005);
+
+  const singleCycleSec = Math.max(0.05, effectiveCutEndSec - effectiveCutStartSec);
+  const slotLoopReps = Math.max(1, Math.floor(slot.loopCount ?? 1));
+  const hasLoopEndSec =
+    slot.loopEndSec !== undefined && slot.loopEndSec !== null && Number.isFinite(slot.loopEndSec);
+  const effectiveLoopEndSec = hasLoopEndSec
+    ? Math.max(0.05, slot.loopEndSec!)
+    : singleCycleSec * slotLoopReps;
+  const effectiveLoopCycles = hasLoopEndSec
+    ? Math.max(1, Math.ceil(effectiveLoopEndSec / singleCycleSec))
+    : slotLoopReps;
+  const isSlotLooped =
+    slot.parsed !== null &&
+    (slotLoopReps > 1 || (hasLoopEndSec && Math.abs(effectiveLoopEndSec - singleCycleSec) > 0.01));
 
   const padLen = totalSlots >= 1000 ? 3 : 2;
   const slotLabel = String(slot.id).padStart(padLen, '0');
   const accentColor = SLOT_ACCENT_HEX[index % SLOT_ACCENT_HEX.length];
-  const isEffectivelyActive =
-    slot.parsed !== null && slot.enabled && (anySoloActive ? slot.solo : !slot.muted);
+  const isColorActive = slot.parsed !== null && slot.enabled;
+  void anySoloActive;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -75,7 +157,7 @@ export const SlotCard = memo(function SlotCard({
     ctx.fillRect(0, 0, width, height);
 
     const { notes, durationTicks, densityGrid } = slot.parsed;
-    ctx.fillStyle = isEffectivelyActive ? accentColor : '#9CA3AF';
+    ctx.fillStyle = isColorActive ? accentColor : '#9CA3AF';
 
     if (densityGrid && densityGrid.length > 0) {
       const cols = 256;
@@ -93,29 +175,73 @@ export const SlotCard = memo(function SlotCard({
         }
       }
       ctx.globalAlpha = 1;
-      return;
+    } else if (notes.length > 0 && durationTicks > 0) {
+      let minPitch = 127;
+      let maxPitch = 0;
+      for (const n of notes) {
+        if (n.pitch < minPitch) minPitch = n.pitch;
+        if (n.pitch > maxPitch) maxPitch = n.pitch;
+      }
+      const pitchSpan = Math.max(12, maxPitch - minPitch + 2);
+
+      const stride = Math.max(1, Math.floor(notes.length / 8000));
+      for (let i = 0; i < notes.length; i += stride) {
+        const n = notes[i];
+        const x = (n.startTick / durationTicks) * width;
+        const w = Math.max(2, (n.durationTick / durationTicks) * width);
+        const normY = (n.pitch - minPitch) / pitchSpan;
+        const y = height - 4 - normY * (height - 8);
+        ctx.fillRect(x, y, w, 2.5);
+      }
     }
 
-    if (notes.length === 0 || durationTicks <= 0) return;
-
-    let minPitch = 127;
-    let maxPitch = 0;
-    for (const n of notes) {
-      if (n.pitch < minPitch) minPitch = n.pitch;
-      if (n.pitch > maxPitch) maxPitch = n.pitch;
+    // Dim trimmed-off prefix/suffix regions when per-slot cut is active
+    if (isSlotTrimmed && totalSlotSec > 0) {
+      const startX = Math.max(0, Math.min(width, (effectiveCutStartSec / totalSlotSec) * width));
+      const endX = Math.max(startX, Math.min(width, (effectiveCutEndSec / totalSlotSec) * width));
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.35)';
+      if (startX > 0) ctx.fillRect(0, 0, startX, height);
+      if (endX < width) ctx.fillRect(endX, 0, width - endX, height);
+      ctx.strokeStyle = '#1D4ED8';
+      ctx.lineWidth = 1.5;
+      if (startX > 0) {
+        ctx.beginPath();
+        ctx.moveTo(startX, 0);
+        ctx.lineTo(startX, height);
+        ctx.stroke();
+      }
+      if (endX < width) {
+        ctx.beginPath();
+        ctx.moveTo(endX, 0);
+        ctx.lineTo(endX, height);
+        ctx.stroke();
+      }
     }
-    const pitchSpan = Math.max(12, maxPitch - minPitch + 2);
 
-    const stride = Math.max(1, Math.floor(notes.length / 8000));
-    for (let i = 0; i < notes.length; i += stride) {
-      const n = notes[i];
-      const x = (n.startTick / durationTicks) * width;
-      const w = Math.max(2, (n.durationTick / durationTicks) * width);
-      const normY = (n.pitch - minPitch) / pitchSpan;
-      const y = height - 4 - normY * (height - 8);
-      ctx.fillRect(x, y, w, 2.5);
+    // Subtle cycle ticks at bottom of mini preview strip when this slot is looped
+    if (isSlotLooped && effectiveLoopCycles > 1) {
+      const markerCount = Math.min(effectiveLoopCycles, 24);
+      ctx.strokeStyle = 'rgba(29, 78, 216, 0.55)';
+      ctx.lineWidth = 1;
+      for (let rep = 1; rep < markerCount; rep++) {
+        const mx = (rep / markerCount) * width;
+        ctx.beginPath();
+        ctx.moveTo(mx, height - 6);
+        ctx.lineTo(mx, height);
+        ctx.stroke();
+      }
     }
-  }, [slot.parsed, isEffectivelyActive, accentColor]);
+  }, [
+    slot.parsed,
+    effectiveCutStartSec,
+    effectiveCutEndSec,
+    isSlotTrimmed,
+    isSlotLooped,
+    effectiveLoopCycles,
+    totalSlotSec,
+    isColorActive,
+    accentColor,
+  ]);
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -151,9 +277,11 @@ export const SlotCard = memo(function SlotCard({
           ? 'border-[#2563EB] bg-blue-50/40'
           : slot.error
             ? 'border-red-300 bg-white'
-            : isEffectivelyActive
-              ? 'border-[#CBD5E1] bg-white'
-              : 'border-[#DFE3EA] bg-white'
+            : isIncludedInMasterLoop
+              ? 'border-[#93C5FD] bg-white'
+              : isColorActive
+                ? 'border-[#CBD5E1] bg-white'
+                : 'border-[#DFE3EA] bg-white'
       }`}
     >
       <input
@@ -264,7 +392,7 @@ export const SlotCard = memo(function SlotCard({
                 />
                 <span
                   className="font-mono text-xs font-semibold tabular-nums"
-                  style={{ color: isEffectivelyActive ? accentColor : '#6B7280' }}
+                  style={{ color: isColorActive ? accentColor : '#6B7280' }}
                 >
                   {slotLabel}
                 </span>
@@ -274,26 +402,34 @@ export const SlotCard = memo(function SlotCard({
               <span
                 title={slot.fileName ?? undefined}
                 className={`truncate text-sm font-medium ${
-                  isEffectivelyActive ? 'text-[#111827]' : 'text-[#6B7280] line-through'
+                  isColorActive
+                    ? 'text-[#111827]'
+                    : 'text-[#6B7280] line-through'
                 }`}
               >
                 {slot.fileName}
               </span>
             </div>
 
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
                 aria-pressed={slot.muted}
-                aria-label={`Mute Slot ${slotLabel}`}
+                aria-label={`Mute the MIDI in Slot ${slotLabel}`}
+                title={slot.muted ? 'MIDI is muted — click to unmute this slot' : 'Mute the MIDI in this slot only'}
                 onClick={() => onUpdate(index, { muted: !slot.muted })}
-                className={`h-8 w-8 rounded border text-xs font-mono font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-[#1D4ED8] ${
+                className={`inline-flex h-8 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#1D4ED8] ${
                   slot.muted
                     ? 'border-amber-600 bg-amber-50 text-amber-800'
-                    : 'border-[#D1D5DB] bg-white text-[#4B5563] hover:bg-[#F3F4F6]'
+                    : 'border-[#D1D5DB] bg-white text-[#374151] hover:bg-[#F3F4F6]'
                 }`}
               >
-                M
+                {slot.muted ? (
+                  <VolumeX className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5 shrink-0 text-[#6B7280]" aria-hidden="true" />
+                )}
+                <span>Mute the MIDI</span>
               </button>
               <button
                 type="button"
@@ -328,6 +464,47 @@ export const SlotCard = memo(function SlotCard({
               </button>
               <button
                 type="button"
+                aria-pressed={cutOpen || isSlotTrimmed}
+                aria-label={`Cut or split Slot ${slotLabel}`}
+                onClick={() => {
+                  const nextOpen = !cutOpen;
+                  setCutOpen(nextOpen);
+                  if (nextOpen && splitTimeDraft === '') {
+                    const mid = (effectiveCutStartSec + effectiveCutEndSec) / 2;
+                    setSplitTimeDraft(formatClockTime(mid));
+                  }
+                }}
+                className={`inline-flex h-8 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#1D4ED8] ${
+                  cutOpen || isSlotTrimmed
+                    ? 'border-[#1D4ED8] bg-blue-50 text-[#1D4ED8]'
+                    : 'border-[#D1D5DB] bg-white text-[#374151] hover:bg-[#F3F4F6]'
+                }`}
+              >
+                <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Cut</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={loopOpen || isSlotLooped}
+                aria-label={`Loop Slot ${slotLabel}`}
+                onClick={() => setLoopOpen((v) => !v)}
+                className={`inline-flex h-8 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#1D4ED8] ${
+                  loopOpen || isSlotLooped
+                    ? 'border-[#1D4ED8] bg-blue-50 text-[#1D4ED8]'
+                    : 'border-[#D1D5DB] bg-white text-[#374151] hover:bg-[#F3F4F6]'
+                }`}
+              >
+                <Repeat className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {hasLoopEndSec
+                    ? `Loop ${formatClockTime(effectiveLoopEndSec)}`
+                    : slotLoopReps > 1
+                      ? `Loop ${slotLoopReps}x`
+                      : 'Loop'}
+                </span>
+              </button>
+              <button
+                type="button"
                 aria-label={`Replace file in Slot ${slotLabel}`}
                 onClick={() => inputRef.current?.click()}
                 className="inline-flex h-8 items-center justify-center rounded border border-[#D1D5DB] bg-white px-2 text-xs font-medium text-[#374151] hover:bg-[#F3F4F6]"
@@ -347,6 +524,22 @@ export const SlotCard = memo(function SlotCard({
 
           {/* Unboxed Tabular Metadata */}
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-[#4B5563] tabular-nums">
+            {slot.muted && (
+              <>
+                <span className="font-semibold text-amber-800">
+                  Muted
+                </span>
+                <span aria-hidden="true">·</span>
+              </>
+            )}
+            {activeTrackNumber !== null && (
+              <>
+                <span className="font-semibold text-[#111827]">
+                  Track {activeTrackNumber}
+                </span>
+                <span aria-hidden="true">·</span>
+              </>
+            )}
             <span>{slot.parsed.trackCount} trk</span>
             <span aria-hidden="true">·</span>
             <span>{slot.parsed.noteCount.toLocaleString()} notes</span>
@@ -363,6 +556,36 @@ export const SlotCard = memo(function SlotCard({
                 ? slot.parsed.channelsUsed.map((c) => c + 1).join(',')
                 : '—'}
             </span>
+            {isSlotTrimmed && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#1D4ED8] font-medium">
+                  Cut {formatClockTime(effectiveCutStartSec)}–{formatClockTime(effectiveCutEndSec)}
+                </span>
+              </>
+            )}
+            {isSlotLooped && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#1D4ED8] font-medium">
+                  {hasLoopEndSec
+                    ? `Loop to ${formatClockTime(effectiveLoopEndSec)}`
+                    : `Loop ${slotLoopReps}x (${formatClockTime(effectiveLoopEndSec)})`}
+                </span>
+              </>
+            )}
+            {isIncludedInMasterLoop && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#1D4ED8] font-medium">Seq Loop</span>
+              </>
+            )}
+            {isExcludedFromMasterLoop && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#6B7280]">1x Only</span>
+              </>
+            )}
             {slot.parsed.isStreaming && (
               <>
                 <span aria-hidden="true">·</span>
@@ -451,29 +674,296 @@ export const SlotCard = memo(function SlotCard({
                 htmlFor={`slot-${slot.id}-offset`}
                 className="block text-[11px] font-medium text-[#4B5563] mb-1"
               >
-                {mergeMode === 'chain' ? 'Start Order' : 'Offset (beats)'}
+                {mergeMode === 'chain' ? 'Start Order' : 'Start At'}
               </label>
               {mergeMode === 'chain' ? (
                 <div className="flex h-8 items-center rounded border border-[#E5E7EB] bg-[#F3F4F6] px-2 font-mono text-xs text-[#6B7280] tabular-nums">
                   Chained
                 </div>
               ) : (
-                <input
+                <TimecodeInput
                   id={`slot-${slot.id}-offset`}
-                  type="number"
-                  min={0}
-                  max={256}
-                  step={0.5}
-                  value={slot.offsetBeats}
-                  onChange={(e) => {
-                    const val = Number(e.target.value);
-                    onUpdate(index, { offsetBeats: Number.isFinite(val) ? Math.max(0, val) : 0 });
-                  }}
+                  value={effectiveOffsetSec}
+                  minSec={0}
+                  onCommit={(sec) => onUpdate(index, { offsetSec: sec })}
+                  placeholder="0:00"
+                  ariaLabel={`Start time for Slot ${slotLabel}`}
                   className="h-8 w-full rounded border border-[#D1D5DB] bg-[#F9FAFB] px-2 font-mono text-xs text-[#111827] tabular-nums focus-visible:outline-2 focus-visible:outline-[#1D4ED8]"
                 />
               )}
             </div>
           </div>
+
+          {(cutOpen || isSlotTrimmed) && (
+            <div className="rounded border border-[#DFE3EA] bg-[#F8FAFC] p-2.5 space-y-2">
+              <div className="grid grid-cols-12 gap-2 items-end">
+                <div className="col-span-6 sm:col-span-3">
+                  <label
+                    htmlFor={`slot-${slot.id}-cut-start`}
+                    className="block text-[11px] font-medium text-[#4B5563] mb-1"
+                  >
+                    Cut Start
+                  </label>
+                  <TimecodeInput
+                    id={`slot-${slot.id}-cut-start`}
+                    value={effectiveCutStartSec}
+                    minSec={0}
+                    maxSec={Math.max(0, effectiveCutEndSec - 0.05)}
+                    onCommit={(sec) => onUpdate(index, { cutStartSec: sec })}
+                    placeholder="0:00"
+                    ariaLabel={`Cut start time for Slot ${slotLabel}`}
+                    className="h-8 w-full rounded border border-[#D1D5DB] bg-white px-2 font-mono text-xs text-[#111827] tabular-nums focus-visible:outline-2 focus-visible:outline-[#1D4ED8]"
+                  />
+                </div>
+
+                <div className="col-span-6 sm:col-span-3">
+                  <label
+                    htmlFor={`slot-${slot.id}-cut-end`}
+                    className="block text-[11px] font-medium text-[#4B5563] mb-1"
+                  >
+                    Cut End
+                  </label>
+                  <TimecodeInput
+                    id={`slot-${slot.id}-cut-end`}
+                    value={effectiveCutEndSec}
+                    minSec={Math.min(totalSlotSec, effectiveCutStartSec + 0.05)}
+                    maxSec={totalSlotSec}
+                    onCommit={(sec) => {
+                      if (sec >= totalSlotSec - 0.01) {
+                        onUpdate(index, { cutEndSec: null, cutEndBeats: null });
+                      } else {
+                        onUpdate(index, { cutEndSec: sec });
+                      }
+                    }}
+                    placeholder="10:55"
+                    ariaLabel={`Cut end time for Slot ${slotLabel}`}
+                    className="h-8 w-full rounded border border-[#D1D5DB] bg-white px-2 font-mono text-xs text-[#111827] tabular-nums focus-visible:outline-2 focus-visible:outline-[#1D4ED8]"
+                  />
+                </div>
+
+                <div className="col-span-8 sm:col-span-4">
+                  <label
+                    htmlFor={`slot-${slot.id}-split-at`}
+                    className="block text-[11px] font-medium text-[#4B5563] mb-1"
+                  >
+                    Split at
+                  </label>
+                  <div className="flex gap-1">
+                    <input
+                      id={`slot-${slot.id}-split-at`}
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="8:18"
+                      title="Enter time as M:SS, MM:SS, H:MM:SS, or seconds (e.g. 8:18)"
+                      value={
+                        splitTimeDraft !== ''
+                          ? splitTimeDraft
+                          : formatClockTime((effectiveCutStartSec + effectiveCutEndSec) / 2)
+                      }
+                      onChange={(e) => setSplitTimeDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const parsedSec =
+                            parseClockTime(splitTimeDraft) ??
+                            (effectiveCutStartSec + effectiveCutEndSec) / 2;
+                          onSplit(index, parsedSec);
+                        }
+                      }}
+                      className="h-8 w-full min-w-[4.25rem] rounded border border-[#D1D5DB] bg-white px-2 font-mono text-xs text-[#111827] tabular-nums focus-visible:outline-2 focus-visible:outline-[#1D4ED8]"
+                    />
+                    <button
+                      type="button"
+                      aria-label={`Split Slot ${slotLabel} at time`}
+                      onClick={() => {
+                        const raw =
+                          splitTimeDraft !== ''
+                            ? parseClockTime(splitTimeDraft)
+                            : (effectiveCutStartSec + effectiveCutEndSec) / 2;
+                        if (raw !== null) {
+                          onSplit(index, raw);
+                        }
+                      }}
+                      className="h-8 shrink-0 rounded border border-[#1D4ED8] bg-[#1D4ED8] px-2.5 text-xs font-medium text-white hover:bg-[#1E40AF]"
+                    >
+                      Split
+                    </button>
+                  </div>
+                </div>
+
+                <div className="col-span-4 sm:col-span-2 flex justify-end">
+                  <button
+                    type="button"
+                    disabled={!isSlotTrimmed}
+                    aria-label={`Reset cut for Slot ${slotLabel}`}
+                    onClick={() => {
+                      onUpdate(index, {
+                        cutStartBeats: 0,
+                        cutEndBeats: null,
+                        cutStartSec: undefined,
+                        cutEndSec: undefined,
+                      });
+                    }}
+                    className="h-8 w-full rounded border border-[#D1D5DB] bg-white px-2 text-xs font-medium text-[#374151] hover:bg-[#F3F4F6] disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    Reset
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {(loopOpen || isSlotLooped) && (
+            <div
+              role="region"
+              aria-label={`Loop Controls for Slot ${slotLabel}`}
+              className="rounded border border-[#BFDBFE] bg-[#F8FAFC] p-2.5 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1" role="group" aria-label={`Loop multiplier presets for Slot ${slotLabel}`}>
+                  <span className="mr-1 text-[11px] font-medium text-[#374151]">Loop</span>
+                  {[1, 2, 4, 8, 16, 24].map((mult) => {
+                    const isSelected = !hasLoopEndSec && slotLoopReps === mult;
+                    return (
+                      <button
+                        key={mult}
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() =>
+                          onUpdate(index, {
+                            loopCount: mult,
+                            loopEndSec: null,
+                          })
+                        }
+                        className={`h-7 min-w-[2.1rem] rounded border px-2 font-mono text-xs font-medium transition-colors tabular-nums ${
+                          isSelected
+                            ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                            : 'border-[#D1D5DB] bg-white text-[#374151] hover:bg-[#F3F4F6]'
+                        }`}
+                      >
+                        {mult}x
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <label
+                    htmlFor={`slot-${slot.id}-loop-times`}
+                    className="text-[11px] font-medium text-[#4B5563]"
+                  >
+                    Times
+                  </label>
+                  <input
+                    id={`slot-${slot.id}-loop-times`}
+                    type="number"
+                    min={1}
+                    max={1000}
+                    step={1}
+                    value={slotLoopReps}
+                    aria-label={`Custom loop times for Slot ${slotLabel}`}
+                    onChange={(e) => {
+                      const v = Math.floor(Number(e.target.value));
+                      if (Number.isFinite(v) && v >= 1) {
+                        onUpdate(index, {
+                          loopCount: Math.min(1000, v),
+                          loopEndSec: null,
+                        });
+                      }
+                    }}
+                    className="h-7 w-16 rounded border border-[#D1D5DB] bg-white px-2 font-mono text-xs text-[#111827] tabular-nums focus-visible:outline-2 focus-visible:outline-[#1D4ED8]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-12 gap-2 items-end">
+                <div className="col-span-6 sm:col-span-3">
+                  <label
+                    htmlFor={`slot-${slot.id}-loop-from`}
+                    className="block text-[11px] font-medium text-[#4B5563] mb-1"
+                  >
+                    Loop From
+                  </label>
+                  <TimecodeInput
+                    id={`slot-${slot.id}-loop-from`}
+                    value={effectiveCutStartSec}
+                    minSec={0}
+                    maxSec={Math.max(0, effectiveCutEndSec - 0.05)}
+                    onCommit={(sec) => onUpdate(index, { cutStartSec: sec })}
+                    placeholder="0:00"
+                    ariaLabel={`Loop section start time for Slot ${slotLabel}`}
+                    className="h-8 w-full rounded border border-[#D1D5DB] bg-white px-2 font-mono text-xs text-[#111827] tabular-nums focus-visible:outline-2 focus-visible:outline-[#1D4ED8]"
+                  />
+                </div>
+
+                <div className="col-span-6 sm:col-span-3">
+                  <label
+                    htmlFor={`slot-${slot.id}-loop-until`}
+                    className="block text-[11px] font-medium text-[#4B5563] mb-1"
+                  >
+                    Cycle End
+                  </label>
+                  <TimecodeInput
+                    id={`slot-${slot.id}-loop-until`}
+                    value={effectiveCutEndSec}
+                    minSec={Math.min(totalSlotSec, effectiveCutStartSec + 0.05)}
+                    maxSec={totalSlotSec}
+                    onCommit={(sec) => {
+                      if (sec >= totalSlotSec - 0.01) {
+                        onUpdate(index, { cutEndSec: null, cutEndBeats: null });
+                      } else {
+                        onUpdate(index, { cutEndSec: sec });
+                      }
+                    }}
+                    placeholder="0:16"
+                    ariaLabel={`Loop cycle end time for Slot ${slotLabel}`}
+                    className="h-8 w-full rounded border border-[#D1D5DB] bg-white px-2 font-mono text-xs text-[#111827] tabular-nums focus-visible:outline-2 focus-visible:outline-[#1D4ED8]"
+                  />
+                </div>
+
+                <div className="col-span-7 sm:col-span-4">
+                  <label
+                    htmlFor={`slot-${slot.id}-loop-end-at`}
+                    className="block text-[11px] font-medium text-[#4B5563] mb-1"
+                  >
+                    End At (Slot Only)
+                  </label>
+                  <TimecodeInput
+                    id={`slot-${slot.id}-loop-end-at`}
+                    value={effectiveLoopEndSec}
+                    minSec={0.1}
+                    onCommit={(sec) => {
+                      const reps = Math.max(1, Math.ceil(sec / singleCycleSec));
+                      onUpdate(index, {
+                        loopEndSec: sec,
+                        loopCount: Math.min(1000, reps),
+                      });
+                    }}
+                    placeholder="8:18"
+                    ariaLabel={`Exact clock time where Slot ${slotLabel} loop ends`}
+                    className="h-8 w-full rounded border border-[#D1D5DB] bg-white px-2 font-mono text-xs text-[#111827] tabular-nums focus-visible:outline-2 focus-visible:outline-[#1D4ED8]"
+                  />
+                </div>
+
+                <div className="col-span-5 sm:col-span-2 flex justify-end">
+                  <button
+                    type="button"
+                    disabled={!isSlotLooped}
+                    aria-label={`Reset loop for Slot ${slotLabel}`}
+                    onClick={() =>
+                      onUpdate(index, {
+                        loopCount: 1,
+                        loopEndSec: null,
+                      })
+                    }
+                    className="h-8 w-full rounded border border-[#D1D5DB] bg-white px-2 text-xs font-medium text-[#374151] hover:bg-[#F3F4F6] disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    Reset
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </section>

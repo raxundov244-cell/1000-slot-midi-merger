@@ -5,8 +5,14 @@ export interface PlayerCallbacks {
   onStateChange: (playing: boolean) => void;
 }
 
+const MIDI_FREQ_TABLE = new Float32Array(128);
+for (let p = 0; p < 128; p++) {
+  MIDI_FREQ_TABLE[p] = 440 * Math.pow(2, (p - 69) / 12);
+}
+
 function midiToFreq(pitch: number): number {
-  return 440 * Math.pow(2, (pitch - 69) / 12);
+  const clamped = pitch < 0 ? 0 : pitch > 127 ? 127 : pitch | 0;
+  return MIDI_FREQ_TABLE[clamped];
 }
 
 const MAX_ACTIVE_VOICES = 36;
@@ -55,16 +61,33 @@ export class WebAudioMidiPlayer {
     return this.ctx;
   }
 
-  setSequence(notes: MidiNote[], totalDuration: number): void {
+  setSequence(notes: MidiNote[], totalDuration: number, preservePlayback = false): void {
     const wasPlaying = this.playing;
-    if (wasPlaying) {
+    if (wasPlaying && (!preservePlayback || totalDuration <= 0)) {
       this.pause();
     }
-    this.notes = [...notes].sort((a, b) => a.startSec - b.startSec);
+    let alreadySorted = true;
+    for (let i = 1; i < notes.length; i++) {
+      if (notes[i].startSec < notes[i - 1].startSec) {
+        alreadySorted = false;
+        break;
+      }
+    }
+    this.notes = alreadySorted ? notes : [...notes].sort((a, b) => a.startSec - b.startSec);
     this.totalDuration = Math.max(0, totalDuration);
     if (this.startOffsetSec > this.totalDuration) {
       this.startOffsetSec = 0;
       this.callbacks.onTimeUpdate(0);
+    }
+    if (wasPlaying && preservePlayback && this.totalDuration > 0 && this.ctx) {
+      const pos = Math.min(this.totalDuration, this.currentTime);
+      this.clearTimers();
+      this.stopAllVoices();
+      this.startOffsetSec = pos;
+      this.audioStartTime = this.ctx.currentTime;
+      this.nextNoteIndex = this.findStartIndex(pos);
+      this.startScheduler();
+      this.startRaf();
     }
   }
 
@@ -75,7 +98,13 @@ export class WebAudioMidiPlayer {
   setVolume(vol: number): void {
     this.volume = Math.max(0, Math.min(1, vol));
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.015);
+      if (this.volume === 0) {
+        this.masterGain.gain.cancelScheduledValues(this.ctx.currentTime);
+        this.masterGain.gain.setValueAtTime(0, this.ctx.currentTime);
+        this.stopAllVoices();
+      } else {
+        this.masterGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.015);
+      }
     }
   }
 
@@ -91,7 +120,7 @@ export class WebAudioMidiPlayer {
   }
 
   play(): void {
-    if (this.notes.length === 0 || this.totalDuration <= 0) return;
+    if (this.totalDuration <= 0) return;
     const ctx = this.ensureContext();
     if (this.startOffsetSec >= this.totalDuration) {
       this.startOffsetSec = 0;
@@ -154,11 +183,18 @@ export class WebAudioMidiPlayer {
   }
 
   private findStartIndex(sec: number): number {
-    let idx = 0;
-    while (idx < this.notes.length && this.notes[idx].startSec < sec - 0.01) {
-      idx++;
+    const threshold = sec - 0.01;
+    let lo = 0;
+    let hi = this.notes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.notes[mid].startSec < threshold) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
     }
-    return idx;
+    return lo;
   }
 
   private clearTimers(): void {
@@ -188,7 +224,7 @@ export class WebAudioMidiPlayer {
   }
 
   private startScheduler(): void {
-    const scheduleAhead = 0.16;
+    const scheduleAhead = 0.045;
     const tick = () => {
       if (!this.playing || !this.ctx) return;
       const elapsed = this.ctx.currentTime - this.audioStartTime;
@@ -216,7 +252,8 @@ export class WebAudioMidiPlayer {
     };
 
     tick();
-    this.schedulerId = window.setInterval(tick, 35);
+    // 240 Hz audio scheduler interval (~4.16ms) for crisp timing and instant live-mute response
+    this.schedulerId = window.setInterval(tick, 4);
   }
 
   private startRaf(): void {
@@ -229,13 +266,20 @@ export class WebAudioMidiPlayer {
   }
 
   private triggerNote(note: MidiNote, when: number): void {
-    if (!this.ctx || !this.masterGain) return;
+    if (note.muted || !this.ctx || !this.masterGain) return;
     if (this.activeNodes.size >= MAX_ACTIVE_VOICES) return;
 
     const dedupeKey = (note.channel << 8) | (note.pitch & 0x7f);
     const prevWhen = this.recentTriggerMap.get(dedupeKey);
     if (prevWhen !== undefined && when - prevWhen < 0.015) {
       return;
+    }
+    if (this.recentTriggerMap.size > 256) {
+      for (const [k, t] of this.recentTriggerMap) {
+        if (when - t >= 0.05) {
+          this.recentTriggerMap.delete(k);
+        }
+      }
     }
     this.recentTriggerMap.set(dedupeKey, when);
 

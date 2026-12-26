@@ -1,11 +1,15 @@
+import { memo } from 'react';
 import { CheckCircle2, Download, X } from 'lucide-react';
 import { StreamMergeProgress } from '../midi/streaming';
+import { formatClockTime } from '../midi/timecode';
 import { MergeMode, MergeOptions, MergeResult, OutputFormat, PpqOption } from '../midi/types';
 
 interface MergeInspectorProps {
   options: MergeOptions;
   outputFileName: string;
   mergeResult: MergeResult | null;
+  loadedSlotCount?: number;
+  mutedSlotCount?: number;
   exportProgress: StreamMergeProgress | null;
   onUpdateOptions: (patch: Partial<MergeOptions>) => void;
   onFileNameChange: (name: string) => void;
@@ -26,17 +30,19 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export function MergeInspector({
+export const MergeInspector = memo(function MergeInspector({
   options,
   outputFileName,
   mergeResult,
+  loadedSlotCount = 0,
+  mutedSlotCount = 0,
   exportProgress,
   onUpdateOptions,
   onFileNameChange,
   onDownload,
   onCancelExport,
 }: MergeInspectorProps) {
-  const canDownload = mergeResult !== null && mergeResult.parsed.noteCount > 0;
+  const canDownload = mergeResult !== null;
 
   return (
     <aside
@@ -80,7 +86,7 @@ export function MergeInspector({
           </div>
           <p className="mt-1.5 text-[11px] text-[#6B7280]">
             {options.mode === 'layer'
-              ? 'Overlays all active slots simultaneously from tick 0 plus each slot’s beat offset.'
+              ? 'Overlays all active slots simultaneously from 0:00 plus each slot’s Start At time.'
               : 'Appends active slots one after another in order from Slot 001 to Slot 1000.'}
           </p>
 
@@ -147,7 +153,7 @@ export function MergeInspector({
           </div>
           <p className="mt-1.5 text-[11px] text-[#6B7280]">
             {options.format === 1
-              ? 'Preserves each active slot as a separate named track plus a Conductor tempo track.'
+              ? 'Preserves each slot as a separate named track plus a Conductor tempo track.'
               : 'Combines all slots into a single unified MIDI track sorted chronologically.'}
           </p>
         </div>
@@ -243,10 +249,14 @@ export function MergeInspector({
             />
           </div>
 
-          <dl className="grid grid-cols-2 gap-y-2 gap-x-4 border-t border-[#EEF0F4] pt-3 text-xs">
-            <dt className="text-[#6B7280]">Active Slots</dt>
-            <dd className="text-right font-mono font-medium text-[#111827] tabular-nums">
-              {mergeResult ? `${mergeResult.activeSlotCount} / 1,000` : '0 / 1,000'}
+          <dl className="grid grid-cols-[auto_1fr] gap-y-2 gap-x-4 border-t border-[#EEF0F4] pt-3 text-xs">
+            <dt className="text-[#6B7280] whitespace-nowrap">Active Slots</dt>
+            <dd className="text-right font-mono font-medium text-[#111827] tabular-nums whitespace-nowrap">
+              {mutedSlotCount > 0
+                ? `${mergeResult ? mergeResult.activeSlotCount : 0} / ${loadedSlotCount} (${mutedSlotCount} muted)`
+                : mergeResult
+                  ? `${mergeResult.activeSlotCount} / 1,000`
+                  : '0 / 1,000'}
             </dd>
 
             <dt className="text-[#6B7280]">Output Tracks</dt>
@@ -256,7 +266,11 @@ export function MergeInspector({
 
             <dt className="text-[#6B7280]">Merged Notes</dt>
             <dd className="text-right font-mono font-medium text-[#111827] tabular-nums">
-              {mergeResult ? mergeResult.parsed.noteCount.toLocaleString() : 0}
+              {mergeResult
+                ? mutedSlotCount > 0
+                  ? `${mergeResult.parsed.noteCount.toLocaleString()} (${(mergeResult.activeNoteCount ?? 0).toLocaleString()} active)`
+                  : mergeResult.parsed.noteCount.toLocaleString()
+                : 0}
             </dd>
 
             <dt className="text-[#6B7280]">Duration</dt>
@@ -279,13 +293,35 @@ export function MergeInspector({
           </dl>
 
           {mergeResult && (
-            <div className="flex items-center gap-1.5 text-[11px] text-[#047857]">
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>
-                {mergeResult.isStreamingEstimate
-                  ? `Streaming SMF Type ${mergeResult.parsed.format} ready (${mergeResult.parsed.trackCount} tracks)`
-                  : `Binary SMF Type ${mergeResult.parsed.format} verified (${mergeResult.parsed.trackCount} tracks)`}
-              </span>
+            <div className="space-y-1">
+              <div className="flex items-center gap-1.5 text-[11px] text-[#047857]">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {mergeResult.isStreamingEstimate
+                    ? `Streaming SMF Type ${mergeResult.parsed.format} ready (${mergeResult.parsed.trackCount} tracks${mutedSlotCount > 0 ? `, ${mutedSlotCount} muted` : ''})`
+                    : `Binary SMF Type ${mergeResult.parsed.format} verified (${mergeResult.parsed.trackCount} tracks${mutedSlotCount > 0 ? `, ${mutedSlotCount} muted` : ''})`}
+                </span>
+              </div>
+              {options.masterCut?.enabled && (
+                <div className="font-mono text-[11px] text-[#1D4ED8] tabular-nums">
+                  {options.masterCut.operation === 'keep'
+                    ? `Cut Active: Keep ${formatClockTime(options.masterCut.startSec)}–${formatClockTime(options.masterCut.endSec ?? mergeResult.parsed.durationSeconds)}`
+                    : `Cut Active: Removed ${formatClockTime(options.masterCut.startSec)}–${formatClockTime(options.masterCut.endSec ?? mergeResult.parsed.durationSeconds)}`}
+                </div>
+              )}
+              {((options.masterLoopCount ?? 1) > 1 ||
+                (options.masterLoopEndSec !== undefined && options.masterLoopEndSec !== null)) && (
+                <div className="font-mono text-[11px] text-[#1D4ED8] tabular-nums">
+                  {options.masterLoopEndSec !== undefined && options.masterLoopEndSec !== null
+                    ? `Loop Active: Until ${formatClockTime(options.masterLoopEndSec)}`
+                    : `Loop Active: ${options.masterLoopCount}x`}
+                  {options.masterLoopTracks !== undefined &&
+                  options.masterLoopTracks !== null &&
+                  options.masterLoopTracks >= 1
+                    ? ` (First ${options.masterLoopTracks} tracks)`
+                    : ' (All tracks)'}
+                </div>
+              )}
             </div>
           )}
 
@@ -328,4 +364,4 @@ export function MergeInspector({
       </div>
     </aside>
   );
-}
+});

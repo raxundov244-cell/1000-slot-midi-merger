@@ -39,6 +39,7 @@ export interface MidiNote {
   startSec: number;
   durationSec: number;
   trackIndex: number;
+  muted?: boolean;
 }
 
 export interface TempoPoint {
@@ -89,7 +90,7 @@ export interface ParsedMidi {
 export type SlotChannelOverride = 'original' | number; // 0..15
 
 export interface MidiSlotConfig {
-  id: number; // 1..20
+  id: number; // 1..1000
   fileName: string | null;
   fileSizeBytes: number;
   sourceBlob?: Blob | null;
@@ -103,11 +104,26 @@ export interface MidiSlotConfig {
   transpose: number; // -24..+24
   velocityScale: number; // 0.25..2.0
   offsetBeats: number; // 0..128 (used in Layer mode)
+  offsetSec?: number; // >= 0 (seconds in Layer mode; overrides offsetBeats when defined)
+  cutStartBeats: number; // >= 0 (in source slot beats)
+  cutEndBeats: number | null; // null = full slot end
+  cutStartSec?: number; // >= 0 (seconds in source slot; overrides cutStartBeats when defined)
+  cutEndSec?: number | null; // null = full slot end (overrides cutEndBeats when defined)
+  loopCount?: number; // integer >= 1 (default 1)
+  loopEndSec?: number | null; // optional exact clock end time (seconds) for this slot's loop
 }
 
 export type MergeMode = 'layer' | 'chain';
 export type OutputFormat = 0 | 1;
 export type PpqOption = 'auto' | 480 | 960;
+export type CutOperation = 'keep' | 'remove';
+
+export interface MasterCutRange {
+  enabled: boolean;
+  operation: CutOperation;
+  startSec: number;
+  endSec: number | null; // null = end of sequence
+}
 
 export interface MergeOptions {
   mode: MergeMode;
@@ -117,6 +133,10 @@ export interface MergeOptions {
   alignChainToBar: boolean;
   masterBpmOverride: number | null; // null = keep original tempo map
   preserveDrumChannelTranspose: boolean;
+  masterCut?: MasterCutRange;
+  masterLoopCount?: number; // integer >= 1 (default 1)
+  masterLoopEndSec?: number | null; // optional exact clock end time (seconds) for whole-song loop
+  masterLoopTracks?: number | null; // null/undefined = all active tracks; integer >= 1 = first N tracks
 }
 
 export interface MergedSlotSpan {
@@ -126,6 +146,8 @@ export interface MergedSlotSpan {
   endTick: number;
   noteCount: number;
   channelOverride: SlotChannelOverride;
+  muted?: boolean;
+  activeTrackIndex?: number | null;
 }
 
 export interface MergeResult {
@@ -133,6 +155,9 @@ export interface MergeResult {
   parsed: ParsedMidi;
   targetPpq: number;
   activeSlotCount: number;
+  mutedSlotCount?: number;
+  activeNoteCount?: number;
+  playbackNotes?: MidiNote[];
   slotSpans: MergedSlotSpan[];
   isStreamingEstimate?: boolean;
   estimatedOutputBytes?: number;

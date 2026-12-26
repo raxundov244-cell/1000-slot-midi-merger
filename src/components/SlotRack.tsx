@@ -1,4 +1,5 @@
-import { memo, useMemo } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { computeVariableRowWindow } from '../midi/timelineView';
 import { MergeMode, MidiSlotConfig } from '../midi/types';
 import { SlotCard } from './SlotCard';
 
@@ -17,6 +18,9 @@ export type SlotFilter =
   | '901-1000';
 
 const BANK_SIZE = 100;
+const EMPTY_ROW_ESTIMATE_PX = 62;
+const LOADED_ROW_ESTIMATE_PX = 250;
+const GRID_GAP_PX = 12;
 
 const BANK_TABS: Array<{ key: Exclude<SlotFilter, 'all' | 'loaded'>; start: number; end: number; label: string }> = [
   { key: '1-100', start: 1, end: 100, label: '001–100' },
@@ -37,12 +41,17 @@ interface SlotRackProps {
   loadedCount: number;
   mergeMode: MergeMode;
   anySoloActive: boolean;
+  activeTrackMap: Map<number, number>;
+  masterLoopTracksLimit: number | null;
+  masterLoopActive: boolean;
   onSelectFilter: (filter: SlotFilter) => void;
   onLoadFiles: (slotIndex: number, files: FileList | File[]) => void;
   onLoadPreset: (slotIndex: number, presetId: string) => void;
   onUpdate: (slotIndex: number, patch: Partial<MidiSlotConfig>) => void;
+  onUnmuteAll: () => void;
   onClear: (slotIndex: number) => void;
   onMove: (slotIndex: number, direction: -1 | 1) => void;
+  onSplit: (slotIndex: number, splitBeat: number) => void;
 }
 
 export const SlotRack = memo(function SlotRack({
@@ -51,24 +60,80 @@ export const SlotRack = memo(function SlotRack({
   loadedCount,
   mergeMode,
   anySoloActive,
+  activeTrackMap,
+  masterLoopTracksLimit,
+  masterLoopActive,
   onSelectFilter,
   onLoadFiles,
   onLoadPreset,
   onUpdate,
+  onUnmuteAll,
   onClear,
   onMove,
+  onSplit,
 }: SlotRackProps) {
-  const bankLoadedCounts = useMemo(() => {
+  const gridContainerRef = useRef<HTMLDivElement>(null);
+  const [viewportMetrics, setViewportMetrics] = useState<{
+    topInViewport: number;
+    viewportHeight: number;
+    cols: number;
+  }>(() => ({
+    topInViewport: 0,
+    viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 900,
+    cols: typeof window !== 'undefined' && window.innerWidth >= 1280 ? 2 : 1,
+  }));
+
+  const isVirtualizedAll = slotFilter === 'all';
+
+  useEffect(() => {
+    if (!isVirtualizedAll) return;
+
+    let rafId: number | null = null;
+    const measure = () => {
+      rafId = null;
+      const rect = gridContainerRef.current?.getBoundingClientRect();
+      const topInViewport = rect ? rect.top : 0;
+      const viewportHeight = window.innerHeight || 900;
+      const cols = window.innerWidth >= 1280 ? 2 : 1;
+      setViewportMetrics((prev) =>
+        Math.abs(prev.topInViewport - topInViewport) < 40 &&
+        prev.viewportHeight === viewportHeight &&
+        prev.cols === cols
+          ? prev
+          : { topInViewport, viewportHeight, cols }
+      );
+    };
+
+    const scheduleMeasure = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(measure);
+    };
+
+    measure();
+    window.addEventListener('scroll', scheduleMeasure, { passive: true });
+    window.addEventListener('resize', scheduleMeasure, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', scheduleMeasure);
+      window.removeEventListener('resize', scheduleMeasure);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [isVirtualizedAll]);
+
+  const { bankLoadedCounts, mutedSlots } = useMemo(() => {
     const counts = new Int32Array(BANK_TABS.length);
-    for (let b = 0; b < BANK_TABS.length; b++) {
-      const start = BANK_TABS[b].start - 1;
-      let c = 0;
-      for (let i = start; i < start + BANK_SIZE; i++) {
-        if (slots[i]?.parsed !== null) c++;
+    const muted: MidiSlotConfig[] = [];
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      if (!s || s.parsed === null) continue;
+      const bankIdx = Math.floor(i / BANK_SIZE);
+      if (bankIdx < counts.length) {
+        counts[bankIdx]++;
       }
-      counts[b] = c;
+      if (s.muted) {
+        muted.push(s);
+      }
     }
-    return counts;
+    return { bankLoadedCounts: counts, mutedSlots: muted };
   }, [slots]);
 
   const visibleEntries = useMemo(() => {
@@ -93,13 +158,72 @@ export const SlotRack = memo(function SlotRack({
     return entries;
   }, [slots, slotFilter]);
 
+  const { renderedEntries, topPaddingPx, bottomPaddingPx } = useMemo(() => {
+    if (!isVirtualizedAll || visibleEntries.length <= 60) {
+      return {
+        renderedEntries: visibleEntries,
+        topPaddingPx: 0,
+        bottomPaddingPx: 0,
+      };
+    }
+
+    const cols = viewportMetrics.cols;
+    const rowCount = Math.ceil(visibleEntries.length / cols);
+    const rowHeights = new Float64Array(rowCount);
+    for (let r = 0; r < rowCount; r++) {
+      let hasLoaded = false;
+      for (let c = 0; c < cols; c++) {
+        const entry = visibleEntries[r * cols + c];
+        if (entry && entry.slot.parsed !== null) {
+          hasLoaded = true;
+          break;
+        }
+      }
+      rowHeights[r] = hasLoaded ? LOADED_ROW_ESTIMATE_PX : EMPTY_ROW_ESTIMATE_PX;
+    }
+
+    const win = computeVariableRowWindow({
+      rowHeights,
+      gapPx: GRID_GAP_PX,
+      containerTopInViewport: viewportMetrics.topInViewport,
+      viewportHeight: viewportMetrics.viewportHeight,
+      overscanPx: 750,
+    });
+
+    const startIdx = win.startRow * cols;
+    const endIdx = Math.min(visibleEntries.length, (win.endRow + 1) * cols);
+    return {
+      renderedEntries: visibleEntries.slice(startIdx, endIdx),
+      topPaddingPx: win.topPaddingPx,
+      bottomPaddingPx: win.bottomPaddingPx,
+    };
+  }, [isVirtualizedAll, visibleEntries, viewportMetrics]);
+
   return (
     <section id="slots" aria-label="1,000 MIDI Input Slots">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="font-display text-sm font-semibold text-[#111827]">
-            Input Slots (001–1000)
-          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="font-display text-sm font-semibold text-[#111827]">
+              Input Slots (001–1000)
+            </h2>
+            {mutedSlots.length > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded border border-amber-300 bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-900">
+                <span>
+                  {mutedSlots.length === 1
+                    ? `1 muted MIDI: Slot ${String(mutedSlots[0].id).padStart(3, '0')}`
+                    : `${mutedSlots.length} muted MIDIs`}
+                </span>
+                <button
+                  type="button"
+                  onClick={onUnmuteAll}
+                  className="underline hover:no-underline font-sans font-semibold"
+                >
+                  {mutedSlots.length === 1 ? 'Unmute' : 'Unmute All'}
+                </button>
+              </span>
+            )}
+          </div>
           <span className="text-xs text-[#6B7280]">
             Drag and drop up to 1,000 .mid files onto any slot across 10 banks
           </span>
@@ -136,14 +260,15 @@ export const SlotRack = memo(function SlotRack({
           </button>
           {BANK_TABS.map((tab, bIdx) => {
             const bankLoaded = bankLoadedCounts[bIdx];
+            const isSelected = slotFilter === tab.key;
             return (
               <button
                 key={tab.key}
                 type="button"
-                aria-pressed={slotFilter === tab.key}
+                aria-pressed={isSelected}
                 onClick={() => onSelectFilter(tab.key)}
                 className={`rounded px-2 py-1 font-mono text-[11px] font-medium transition-colors whitespace-nowrap tabular-nums ${
-                  slotFilter === tab.key
+                  isSelected
                     ? 'bg-white text-[#111827] shadow-xs'
                     : 'text-[#4B5563] hover:text-[#111827]'
                 }`}
@@ -155,22 +280,46 @@ export const SlotRack = memo(function SlotRack({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 items-start gap-3 xl:grid-cols-2">
-        {visibleEntries.map(({ slot, index }) => (
-          <SlotCard
-            key={slot.id}
-            slot={slot}
-            index={index}
-            totalSlots={slots.length}
-            mergeMode={mergeMode}
-            anySoloActive={anySoloActive}
-            onLoadFiles={onLoadFiles}
-            onLoadPreset={onLoadPreset}
-            onUpdate={onUpdate}
-            onClear={onClear}
-            onMove={onMove}
-          />
-        ))}
+      <div ref={gridContainerRef}>
+        {topPaddingPx > 0 && <div style={{ height: `${topPaddingPx}px` }} aria-hidden="true" />}
+        <div className="grid grid-cols-1 items-start gap-3 xl:grid-cols-2">
+          {renderedEntries.map(({ slot, index }) => {
+            const trackNum = activeTrackMap.get(slot.id) ?? null;
+            const isMutedSlot = anySoloActive ? !slot.solo : slot.muted;
+            const hasTrackLimit = masterLoopTracksLimit !== null && masterLoopTracksLimit >= 1;
+            const isIncludedInMasterLoop =
+              trackNum !== null &&
+              !isMutedSlot &&
+              (masterLoopActive || hasTrackLimit) &&
+              (hasTrackLimit ? trackNum <= masterLoopTracksLimit! : true);
+            const isExcludedFromMasterLoop =
+              trackNum !== null &&
+              !isMutedSlot &&
+              hasTrackLimit &&
+              trackNum > masterLoopTracksLimit!;
+
+            return (
+              <SlotCard
+                key={slot.id}
+                slot={slot}
+                index={index}
+                totalSlots={slots.length}
+                mergeMode={mergeMode}
+                anySoloActive={anySoloActive}
+                activeTrackNumber={trackNum}
+                isIncludedInMasterLoop={isIncludedInMasterLoop}
+                isExcludedFromMasterLoop={isExcludedFromMasterLoop}
+                onLoadFiles={onLoadFiles}
+                onLoadPreset={onLoadPreset}
+                onUpdate={onUpdate}
+                onClear={onClear}
+                onMove={onMove}
+                onSplit={onSplit}
+              />
+            );
+          })}
+        </div>
+        {bottomPaddingPx > 0 && <div style={{ height: `${bottomPaddingPx}px` }} aria-hidden="true" />}
       </div>
 
       {slotFilter === 'loaded' && loadedCount === 0 && (

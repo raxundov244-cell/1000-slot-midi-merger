@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Download } from 'lucide-react';
 
 interface HeaderProps {
@@ -5,7 +6,7 @@ interface HeaderProps {
   onDownload: () => void;
 }
 
-export function Header({ canDownload, onDownload }: HeaderProps) {
+export const Header = memo(function Header({ canDownload, onDownload }: HeaderProps) {
   return (
     <header className="border-b border-[#DFE3EA] bg-white">
       <div className="mx-auto flex max-w-[1400px] items-center justify-between gap-8 px-4 py-3.5 sm:px-6">
@@ -42,4 +43,4 @@ export function Header({ canDownload, onDownload }: HeaderProps) {
       </div>
     </header>
   );
-}
+});
